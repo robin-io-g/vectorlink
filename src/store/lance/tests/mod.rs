@@ -5223,6 +5223,36 @@ async fn cleanup_compaction_branches_deletes_stale_branch() {
     );
 }
 
+/// The locked per-domain startup pass deletes stale rebuild branches just
+/// like the synchronous whole-store cleanup.
+#[tokio::test]
+async fn cleanup_domain_under_pipeline_locks_deletes_stale_branch() {
+    let (store, _tmp) = make_test_store(8);
+    let domain = "admin/cleanup_locked";
+
+    let v1 = store
+        .io_upsert_chunks(domain, "main", "doc/A", &[make_row(8, 1.0, "doc/A", "alpha")])
+        .await
+        .expect("upsert A");
+    store.io_tag_commit(domain, "main", "c0", v1).await.expect("tag c0");
+    store
+        .io_create_branch(domain, &compact_rebuild_branch_name(1), v1)
+        .await
+        .expect("create stale rebuild branch");
+
+    let cleaned = store
+        .io_cleanup_domain_under_pipeline_locks(domain)
+        .await
+        .expect("locked cleanup");
+    assert_eq!(cleaned.len(), 1, "one stale branch should be cleaned");
+
+    let branches_after = store.io_list_branches(domain).await.expect("list branches");
+    assert!(
+        !branches_after.contains(&compact_rebuild_branch_name(1)),
+        "stale branch should be deleted after locked cleanup"
+    );
+}
+
 /// Cleanup is a no-op when no stale .-compact_rebuild_* branch exists.
 #[tokio::test]
 async fn cleanup_compaction_branches_noop_when_clean() {

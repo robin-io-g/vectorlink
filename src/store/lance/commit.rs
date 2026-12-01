@@ -137,6 +137,78 @@ impl LanceStore {
         Ok(cleaned)
     }
 
+    /// Pause between startup-cleanup domains so the scan does not saturate
+    /// disk I/O while the server is already serving. Tunable via
+    /// VECTORLINK_STARTUP_CLEANUP_DELAY_MS; 0 restores the old back-to-back scan.
+    fn startup_cleanup_delay() -> Duration {
+        std::env::var("VECTORLINK_STARTUP_CLEANUP_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_millis(200))
+    }
+
+    /// Spawn the startup cleanup as a low-intensity background task instead of
+    /// blocking engine initialization on it. Stale compaction branches and
+    /// orphaned tags are a safety concern, but waiting for every domain's
+    /// index-dir scan delays readiness on tenants with large stores, so the
+    /// pass runs detached and reports through the log.
+    ///
+    /// The task runs on `handle`: embedded callers initialize outside a
+    /// runtime context, where `tokio::spawn` would panic.
+    ///
+    /// Each domain is cleaned under its pipeline locks, so concurrent index
+    /// pushes serialize with the pass instead of racing its live-UUID scan.
+    pub fn spawn_startup_cleanup(self: &Arc<Self>, handle: tokio::runtime::Handle) {
+        let store = Arc::clone(self);
+        handle.spawn(async move {
+            let delay = Self::startup_cleanup_delay();
+            let domains = store.discover_on_disk_datasets();
+            let mut cleaned: Vec<(String, String)> = Vec::new();
+
+            for domain in &domains {
+                let domain_cleaned = store
+                    .io_cleanup_domain_under_pipeline_locks(domain)
+                    .await
+                    .unwrap_or_else(|e| {
+                        log::warn!(
+                            "[startup] WARNING: orphaned tag/stale branch cleanup failed for domain '{}': {}",
+                            domain, e
+                        );
+                        Vec::new()
+                    });
+                cleaned.extend(domain_cleaned);
+
+                if delay > Duration::ZERO {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+
+            if !cleaned.is_empty() {
+                log::info!(
+                    "[startup] cleaned {} stale compaction branch(es) from crashed compaction(s)",
+                    cleaned.len()
+                );
+            }
+            log::info!("[startup] startup cleanup complete");
+        });
+    }
+
+    /// Run the per-domain startup cleanup while holding that domain's
+    /// pipeline locks, so index pushes cannot interleave with the
+    /// live-index-UUID scan that decides which index dirs are stale.
+    pub(crate) async fn io_cleanup_domain_under_pipeline_locks(
+        &self,
+        domain: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let branches = self.io_list_branches(domain).await?;
+        let mut guards = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            guards.push(self.acquire_pipeline_lock(domain, branch).await);
+        }
+        self.io_cleanup_orphaned_tags_and_stale_branches(domain).await
+    }
+
     /// Clean up orphaned tags and stale rebuild branches for a single domain.
     ///
     /// This function:
