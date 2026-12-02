@@ -136,16 +136,11 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Startup cleanup: delete any stale __compact_rebuild branches left by
     // a crashed compaction. This is a critical safety check — a lingering
     // rebuild branch indicates a crashed compaction and should not be served.
-    // A write — skipped entirely in read-only mode.
+    // A write — skipped entirely in read-only mode. The pass runs as a
+    // low-intensity background task so engine startup does not wait for the
+    // per-domain index-dir scan; requests are served while it runs.
     if !service.is_read_only() {
-        let cleaned = store_for_shutdown.io_cleanup_compaction_branches().await?;
-        if !cleaned.is_empty() {
-            eprintln!(
-                "[startup] cleaned {} stale {} branch(es) from crashed compaction(s)",
-                cleaned.len(),
-                vectorlink::store::lance::COMPACT_REBUILD_PREFIX
-            );
-        }
+        store_for_shutdown.spawn_startup_cleanup(tokio::runtime::Handle::current());
     }
 
     let port = config.port;
