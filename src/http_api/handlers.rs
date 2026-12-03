@@ -366,6 +366,32 @@ fn validate_branch_name(branch: &str) -> Result<(), Response> {
     Ok(())
 }
 
+struct CancelOnDrop<S> {
+    inner: S,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl<S> futures::Stream for CancelOnDrop<S>
+where
+    S: futures::Stream + Unpin,
+{
+    type Item = S::Item;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_next(cx)
+    }
+}
+
+impl<S> Drop for CancelOnDrop<S> {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
 // ─────────────────────────── Handlers ─────────────────────────────────────
 
 async fn handle_last_indexed(
@@ -470,6 +496,8 @@ async fn handle_push(
     let (progress_tx, progress_rx) = mpsc::channel::<ProgressUpdate>(1024);
     let progress_tx_opt = if is_stream { Some(progress_tx) } else { None };
 
+    let client_cancel = tokio_util::sync::CancellationToken::new();
+
     // Start the streaming pipeline — it will read operations from op_rx.
     let pipeline_result = state
         .service
@@ -481,6 +509,7 @@ async fn handle_push(
             op_rx,
             progress_tx_opt,
             params.expected_docs,
+            if is_stream { Some(client_cancel.clone()) } else { None },
         )
         .await;
 
@@ -604,6 +633,10 @@ async fn handle_push(
             });
             Ok::<_, std::io::Error>(format!("{}\n", json))
         });
+        let ndjson_stream = CancelOnDrop {
+            inner: ndjson_stream,
+            token: client_cancel,
+        };
 
         // Build response with X-Task-Id header and streaming body.
         let mut response = Response::new(Body::from_stream(ndjson_stream));
