@@ -599,6 +599,7 @@ impl SearchService {
         operation_rx: mpsc::Receiver<Operation>,
         progress_tx: Option<mpsc::Sender<ProgressUpdate>>,
         expected_docs: Option<u64>,
+        client_cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<String, ServiceError> {
         let rp =
             parse_domain(domain_raw).map_err(|e| ServiceError::Validation(e.to_string()))?;
@@ -713,6 +714,17 @@ impl SearchService {
             }
         };
 
+        // A dropped response stream cancels the client token; forward that to
+        // the pipeline token so a disconnected push cannot hold the branch
+        // pipeline lock forever.
+        if let Some(client_cancel) = client_cancel {
+            let pipeline_cancel = cancel_token_for_task.clone();
+            tokio::spawn(async move {
+                client_cancel.cancelled().await;
+                pipeline_cancel.cancel();
+            });
+        }
+
         let handle = tokio::spawn(async move {
             let _pipeline_guard = pipeline_guard;
             store.pipeline_active_tasks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -736,10 +748,18 @@ impl SearchService {
             // - during each embed HTTP call via tokio::select!
             // This ensures immediate cancellation when a reindex triggers a
             // new push, releasing memory from the old pipeline.
-            let result = io_run_index_pipeline_stream(
-                &ctx, &commit, operation_rx, progress_tx, &cancel_token_for_task,
-                expected_docs,
-            ).await;
+            // Cancellation must interrupt every await in the pipeline, not
+            // only the operation receive and embed calls: dropping the future
+            // releases the dataset handles and the branch pipeline lock.
+            let result = tokio::select! {
+                r = io_run_index_pipeline_stream(
+                    &ctx, &commit, operation_rx, progress_tx, &cancel_token_for_task,
+                    expected_docs,
+                ) => r,
+                _ = cancel_token_for_task.cancelled() => {
+                    Err("pipeline cancelled".to_string())
+                }
+            };
 
             // Unregister cancel token — pipeline completed (not cancelled).
             store.unregister_pipeline_cancel_token(&domain_str, &branch).await;
