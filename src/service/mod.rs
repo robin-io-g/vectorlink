@@ -714,17 +714,6 @@ impl SearchService {
             }
         };
 
-        // A dropped response stream cancels the client token; forward that to
-        // the pipeline token so a disconnected push cannot hold the branch
-        // pipeline lock forever.
-        if let Some(client_cancel) = client_cancel {
-            let pipeline_cancel = cancel_token_for_task.clone();
-            tokio::spawn(async move {
-                client_cancel.cancelled().await;
-                pipeline_cancel.cancel();
-            });
-        }
-
         let handle = tokio::spawn(async move {
             let _pipeline_guard = pipeline_guard;
             store.pipeline_active_tasks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -751,13 +740,24 @@ impl SearchService {
             // Cancellation must interrupt every await in the pipeline, not
             // only the operation receive and embed calls: dropping the future
             // releases the dataset handles and the branch pipeline lock.
+            // A dropped response stream cancels only the client token, so the
+            // task reports a disconnect instead of a reindex supersede.
+            let client_cancelled = async {
+                match &client_cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             let result = tokio::select! {
                 r = io_run_index_pipeline_stream(
                     &ctx, &commit, operation_rx, progress_tx, &cancel_token_for_task,
                     expected_docs,
                 ) => r,
                 _ = cancel_token_for_task.cancelled() => {
-                    Err("pipeline cancelled".to_string())
+                    Err("pipeline superseded by new push (reindex)".to_string())
+                }
+                _ = client_cancelled => {
+                    Err("client disconnected".to_string())
                 }
             };
 
