@@ -2103,6 +2103,7 @@ pub fn build_router(state: AppState, require_auth: bool) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::model::ErrorKind;
 
     #[test]
     fn valid_data_version_passes() {
@@ -2165,6 +2166,23 @@ mod tests {
         let json = r#"{"op":"Error","message":"something went wrong"}"#;
         let op: Operation = serde_json::from_str(json).unwrap();
         assert!(matches!(op, Operation::Error { .. }));
+    }
+
+    #[test]
+    fn operation_error_kind_defaults_to_retryable() {
+        // A missing kind is unknown — and unknown retries.
+        let op: Operation = serde_json::from_str(r#"{"op":"Error","message":"x"}"#).unwrap();
+        assert!(matches!(op, Operation::Error { kind: ErrorKind::Retryable, .. }));
+
+        // An unrecognised kind is unknown too — retry, never skip silently.
+        let op: Operation = serde_json::from_str(r#"{"op":"Error","message":"x","kind":"bogus"}"#).unwrap();
+        assert!(matches!(op, Operation::Error { kind: ErrorKind::Retryable, .. }));
+
+        let op: Operation = serde_json::from_str(r#"{"op":"Error","message":"x","kind":"content"}"#).unwrap();
+        assert!(matches!(op, Operation::Error { kind: ErrorKind::Content, .. }));
+
+        let op: Operation = serde_json::from_str(r#"{"op":"Error","message":"x","kind":"retryable"}"#).unwrap();
+        assert!(matches!(op, Operation::Error { kind: ErrorKind::Retryable, .. }));
     }
 
     #[test]

@@ -128,7 +128,7 @@ describe("Operation semantics (Changed / Deleted / Error) — e2e", function () 
     const B = "terminusdb:///ops/Batch/b"
     const result = await pushAndWait(DOMAIN, BRANCH, "err_c0", [
       { op: "Inserted", id: A, string: "First batch doc with marker alphamark." },
-      { op: "Error", message: "render failed for some upstream doc" },
+      { op: "Error", kind: "content", message: "render failed for some upstream doc" },
       { op: "Inserted", id: B, string: "Third batch doc with marker betamark." },
     ])
 
@@ -144,6 +144,49 @@ describe("Operation semantics (Changed / Deleted / Error) — e2e", function () 
     expect(aFts.body.some(h => h.id === A), "doc A indexed").to.equal(true)
     const bFts = await searchMode(DOMAIN, "err_c0", "betamark", "fts", { count: 50 })
     expect(bFts.body.some(h => h.id === B), "doc B indexed").to.equal(true)
+  })
+
+  it("retryable Operation::Error: the push fails, nothing is tagged, last-indexed does not advance", async function () {
+    // A server-side/unknown failure must NOT be silently skipped: the task
+    // ends in Error and the commit stays unindexed so the producer retries it.
+    const RETRY = "retry_err_c0"
+    const body = [
+      { op: "Inserted", id: "terminusdb:///ops/Batch/good", string: "A good doc with marker gammamark." },
+      { op: "Error", kind: "retryable", message: "embedding provider returned 500" },
+    ].map(l => JSON.stringify(l)).join("\n")
+    const pushRes = await agent()
+      .post("/push")
+      .query({ domain: DOMAIN, branch: BRANCH, target_commit: RETRY })
+      .set("Authorization", authHeader())
+      .set("Content-Type", "application/x-ndjson")
+      .send(body)
+      .expect(200)
+
+    // Poll until the task reaches a terminal state.
+    const start = Date.now()
+    let terminal = null
+    while (Date.now() - start < 90000) {
+      const res = await agent()
+        .get("/check")
+        .query({ task_id: pushRes.text })
+        .set("Authorization", authHeader())
+      if (res.status === 200 && (res.body.status === "Complete" || res.body.status === "Error")) {
+        terminal = res.body
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    expect(terminal, "task must reach a terminal state").to.not.equal(null)
+    expect(terminal.status, "retryable error must fail the task").to.equal("Error")
+    expect(terminal.error).to.match(/retryable indexing error/i)
+
+    // last-indexed must still be err_c0 — the failed commit was not tagged.
+    const li = await agent()
+      .get("/last-indexed")
+      .query({ domain: DOMAIN, branch: BRANCH })
+      .set("Authorization", authHeader())
+      .expect(200)
+    expect(li.body.commit).to.equal("err_c0", "last-indexed must not advance past a retryable failure")
   })
 })
 

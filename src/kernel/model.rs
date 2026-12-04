@@ -163,6 +163,21 @@ impl SearchMode {
     }
 }
 
+/// Classification of an `Error` operation. `Content` is permanent for the
+/// document version that produced it (bad render instructions, invalid
+/// template) — the commit may skip the document and advance. `Retryable`
+/// covers server-side and unknown failures — the push must fail so the
+/// commit is retried rather than silently skipped. A missing or
+/// unrecognised `kind` deserialises as `Retryable`: when in doubt, retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ErrorKind {
+    Content,
+    #[serde(other)]
+    #[default]
+    Retryable,
+}
+
 /// NDJSON push operation (one line of the push body).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op")]
@@ -170,7 +185,11 @@ pub enum Operation {
     Inserted { id: String, string: String },
     Changed { id: String, string: String },
     Deleted { id: String },
-    Error { message: String },
+    Error {
+        message: String,
+        #[serde(default)]
+        kind: ErrorKind,
+    },
     /// Push-level failure emitted by the vectorlink body reader on protocol
     /// corruption (malformed NDJSON, invalid UTF-8, broken stream) — the input
     /// is truncated, so the push must fail and never tag. Distinct from
@@ -221,6 +240,11 @@ pub enum ProgressUpdate {
 pub struct SkippedDoc {
     pub id: String,
     pub message: String,
+    /// Set only when the skip is a proven permanent content failure for this
+    /// document version. Absent means the cause is unknown or systemic, so a
+    /// consumer must not treat an all-skipped commit as healthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ErrorKind>,
 }
 
 /// Search result hit (frozen wire shape; hybrid leg fields are additive and
@@ -424,6 +448,7 @@ mod tests {
             skipped: vec![SkippedDoc {
                 id: "doc/bad".to_owned(),
                 message: "chunking failed: empty".to_owned(),
+                kind: None,
             }],
         };
         let json = serde_json::to_string(&update).expect("serialize");
