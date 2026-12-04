@@ -288,7 +288,7 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            Operation::Error { message } => {
+            Operation::Error { message, .. } => {
                 eprintln!("  skip {}: operation error — {}", i + 1, message);
                 skipped_count += 1;
             }

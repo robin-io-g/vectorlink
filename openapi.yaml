@@ -1385,6 +1385,15 @@ components:
       properties:
         op:      { type: string, const: Error }
         message: { type: string, description: "Upstream per-doc render failure; skipped and recorded, never silently dropped." }
+        kind:
+          type: string
+          enum: [content, retryable]
+          description: >
+            Error classification. `content` is permanent for this document
+            version (bad render instructions) — the document is skipped and
+            the commit still advances. `retryable` (also the default when
+            omitted or unrecognised) is a server-side or unknown failure —
+            the push fails and the commit is retried instead of skipped.
     OpAbort:
       type: object
       required: [op]
@@ -1418,6 +1427,14 @@ components:
       properties:
         id:      { type: string, description: "Document IRI that failed." }
         message: { type: string, description: "Error message for the skipped document." }
+        kind:
+          type: string
+          enum: [content, retryable]
+          description: >
+            Present only for proven permanent content failures — the skip is
+            safe to advance past. Absent means the cause is unknown or
+            systemic; a consumer must not treat an all-skipped commit as
+            healthy.
 
     Chunk:
       type: object

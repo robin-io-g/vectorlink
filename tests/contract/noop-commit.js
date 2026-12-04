@@ -93,8 +93,8 @@ describe("RISK-26: no-op/empty commits must tag + advance last_indexed", functio
 
     // Step 2: push an all-error commit.
     const errorOps = [
-      { op: "Error", message: "render failed: doc/broken1" },
-      { op: "Error", message: "render failed: doc/broken2" },
+      { op: "Error", kind: "content", message: "render failed: doc/broken1" },
+      { op: "Error", kind: "content", message: "render failed: doc/broken2" },
     ]
     const errorResult = await pushAndWait(DOMAIN, BRANCH, "c1_all_error", errorOps)
     expect(errorResult.indexed_documents).to.equal(0)

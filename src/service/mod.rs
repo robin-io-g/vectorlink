@@ -21,7 +21,7 @@ use crate::ingest;
 use crate::kernel::distance::l2_normalize;
 use crate::kernel::error::ServiceError;
 use crate::kernel::model::{
-    parse_domain, BranchName, Domain, DuplicateGroup, InternalStats, LastIndexed, Operation,
+    parse_domain, BranchName, Domain, DuplicateGroup, ErrorKind, InternalStats, LastIndexed, Operation,
     ProgressUpdate, Ref, SearchHit, SearchMode, SkippedDoc, Statistics, TaskStatus,
 };
 use crate::store::lance::{
@@ -2190,6 +2190,7 @@ async fn io_run_index_pipeline(
                         skipped.push(SkippedDoc {
                             id: id.clone(),
                             message: "chunking produced zero chunks".to_owned(),
+                            kind: Some(ErrorKind::Content),
                         });
                     }
                     Ok(chunks) => {
@@ -2203,6 +2204,7 @@ async fn io_run_index_pipeline(
                         skipped.push(SkippedDoc {
                             id: id.clone(),
                             message: format!("chunking failed: {}", e),
+                            kind: None,
                         });
                     }
                 }
@@ -2213,6 +2215,7 @@ async fn io_run_index_pipeline(
                         skipped.push(SkippedDoc {
                             id: id.clone(),
                             message: "chunking produced zero chunks".to_owned(),
+                            kind: Some(ErrorKind::Content),
                         });
                     }
                     Ok(chunks) => {
@@ -2226,6 +2229,7 @@ async fn io_run_index_pipeline(
                         skipped.push(SkippedDoc {
                             id: id.clone(),
                             message: format!("chunking failed: {}", e),
+                            kind: None,
                         });
                     }
                 }
@@ -2233,13 +2237,20 @@ async fn io_run_index_pipeline(
             Operation::Deleted { id } => {
                 delete_ids.push(id.clone());
             }
-            Operation::Error { message } => {
-                // Per spec: Operation::Error → skip+record, do not fail the whole task.
-                skipped.push(SkippedDoc {
+            Operation::Error { message, kind } => match kind {
+                // Permanent content failure for this document version: skip
+                // and record, the commit still tags and advances.
+                ErrorKind::Content => skipped.push(SkippedDoc {
                     id: "unknown".to_owned(),
                     message: format!("operation error: {}", message),
-                });
-            }
+                    kind: Some(ErrorKind::Content),
+                }),
+                // Server-side or unknown failure: fail the push so the commit
+                // is retried instead of silently skipped.
+                ErrorKind::Retryable => {
+                    return Err(format!("retryable indexing error: {}", message));
+                }
+            },
             Operation::Fatal { message } => {
                 // Body-reader protocol corruption: the input is truncated, so
                 // tagging would index a partial commit — fail instead.
@@ -2330,6 +2341,7 @@ async fn io_run_index_pipeline(
             skipped.push(SkippedDoc {
                 id: doc.id.clone(),
                 message: failure_msg,
+                kind: None,
             });
             continue;
         }
@@ -2349,6 +2361,7 @@ async fn io_run_index_pipeline(
                             "internal: EmbedResult::Failed after first_failure check (doc): {}",
                             msg
                         ),
+                        kind: None,
                     });
                     extraction_failed = true;
                     break;
@@ -2369,6 +2382,7 @@ async fn io_run_index_pipeline(
                             "internal: EmbedResult::Failed after first_failure check (query): {}",
                             msg
                         ),
+                        kind: None,
                     });
                     extraction_failed = true;
                     break;
@@ -2681,6 +2695,11 @@ async fn io_run_index_pipeline_stream(
     let mut skipped: Vec<SkippedDoc> = Vec::new();
     let mut indexed_count: u64 = 0;
     let mut total_docs_seen: u64 = 0;
+    // Content-classified Error ops seen. A producer that hits a commit-level
+    // content failure (e.g. an invalid embedding template) reports one Error
+    // op and ends the stream cleanly without enumerating the remaining docs —
+    // the error covers them, so the truncation check must not reject it.
+    let mut content_errors: u64 = 0;
 
     // Micro-batch buffer: collect docs until we have enough to embed+write.
     const MICRO_BATCH_DOCS: usize = 2000;
@@ -2829,7 +2848,7 @@ async fn io_run_index_pipeline_stream(
                 });
 
                 if let Some(failure_msg) = first_failure {
-                    skipped.push(SkippedDoc { id: doc.id.clone(), message: failure_msg });
+                    skipped.push(SkippedDoc { id: doc.id.clone(), message: failure_msg, kind: None });
                     continue;
                 }
 
@@ -2843,6 +2862,7 @@ async fn io_run_index_pipeline_stream(
                             skipped.push(SkippedDoc {
                                 id: doc.id.clone(),
                                 message: format!("internal: EmbedResult::Failed after check (doc): {}", msg),
+                                kind: None,
                             });
                             embeddings_doc.clear();
                             break;
@@ -2860,6 +2880,7 @@ async fn io_run_index_pipeline_stream(
                             skipped.push(SkippedDoc {
                                 id: doc.id.clone(),
                                 message: format!("internal: EmbedResult::Failed after check (query): {}", msg),
+                                kind: None,
                             });
                             embeddings_query.clear();
                             break;
@@ -2954,13 +2975,13 @@ async fn io_run_index_pipeline_stream(
                 total_docs_seen += 1;
                 match chunk::chunk_text(ctx.tokenizer, &string, ctx.chunk_params) {
                     Ok(chunks) if chunks.is_empty() => {
-                        skipped.push(SkippedDoc { id, message: "chunking produced zero chunks".to_owned() });
+                        skipped.push(SkippedDoc { id, message: "chunking produced zero chunks".to_owned(), kind: Some(ErrorKind::Content) });
                     }
                     Ok(chunks) => {
                         batch_docs.push(DocToEmbed { id, chunks, is_changed: false });
                     }
                     Err(e) => {
-                        skipped.push(SkippedDoc { id, message: format!("chunking failed: {}", e) });
+                        skipped.push(SkippedDoc { id, message: format!("chunking failed: {}", e), kind: None });
                     }
                 }
             }
@@ -2968,21 +2989,40 @@ async fn io_run_index_pipeline_stream(
                 total_docs_seen += 1;
                 match chunk::chunk_text(ctx.tokenizer, &string, ctx.chunk_params) {
                     Ok(chunks) if chunks.is_empty() => {
-                        skipped.push(SkippedDoc { id, message: "chunking produced zero chunks".to_owned() });
+                        skipped.push(SkippedDoc { id, message: "chunking produced zero chunks".to_owned(), kind: Some(ErrorKind::Content) });
                     }
                     Ok(chunks) => {
                         batch_docs.push(DocToEmbed { id, chunks, is_changed: true });
                     }
                     Err(e) => {
-                        skipped.push(SkippedDoc { id, message: format!("chunking failed: {}", e) });
+                        skipped.push(SkippedDoc { id, message: format!("chunking failed: {}", e), kind: None });
                     }
                 }
             }
             Operation::Deleted { id } => {
                 all_delete_ids.push(id);
             }
-            Operation::Error { message } => {
-                skipped.push(SkippedDoc { id: "unknown".to_owned(), message: format!("operation error: {}", message) });
+            Operation::Error { message, kind } => {
+                // Error ops are document ops for the producer — count them so
+                // the expected_docs truncation check below stays exact.
+                total_docs_seen += 1;
+                match kind {
+                    ErrorKind::Content => {
+                        content_errors += 1;
+                        skipped.push(SkippedDoc {
+                            id: "unknown".to_owned(),
+                            message: format!("operation error: {}", message),
+                            kind: Some(ErrorKind::Content),
+                        });
+                    }
+                    ErrorKind::Retryable => {
+                        let msg = format!("retryable indexing error: {}", message);
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.send(ProgressUpdate::Error { error: msg.clone() }).await;
+                        }
+                        return Err(msg);
+                    }
+                }
             }
             Operation::Fatal { message } => {
                 // Body-reader protocol corruption: the input is truncated, so
@@ -3019,12 +3059,16 @@ async fn io_run_index_pipeline_stream(
     // advance past documents that never arrived — a permanent skip.
     if let Some(expected) = expected_docs {
         let received = total_docs_seen + all_delete_ids.len() as u64;
-        if received < expected {
-            // received counts New/Changed/Deleted only — a stream of
-            // Operation::Error entries (e.g. server-side render failures)
-            // or a producer-side parse abort yields 0 without these. The
-            // first failure is the real cause; include it so callers do
-            // not have to read the task record to diagnose the push.
+        // A clean end-of-stream below the declared count means the producer
+        // stopped early. With a content Error op that stop is the reported
+        // permanent failure (it covers the unenumerated remainder); without
+        // one the body was cut short and the commit must be retried.
+        if received < expected && content_errors == 0 {
+            // received counts every document op (Inserted/Changed/Deleted/Error).
+            // A stream cut short by a producer-side parse abort yields fewer
+            // ops than declared. The first failure is the real cause; include
+            // it so callers do not have to read the task record to diagnose
+            // the push.
             let msg = if let Some(first) = skipped.first() {
                 format!(
                     "truncated push: expected {} document ops, received {} (first failure: {})",
@@ -3290,10 +3334,10 @@ mod tests_risk26 {
         store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
         store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
 
-        // ACT: push a commit with ONLY Operation::Error entries.
+        // ACT: push a commit with ONLY content-error Operation::Error entries.
         let operations = vec![
-            Operation::Error { message: "render failed: doc/broken1".to_owned() },
-            Operation::Error { message: "render failed: doc/broken2".to_owned() },
+            Operation::Error { message: "render failed: doc/broken1".to_owned(), kind: ErrorKind::Content },
+            Operation::Error { message: "render failed: doc/broken2".to_owned(), kind: ErrorKind::Content },
         ];
         let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
         let (indexed, skipped) = io_run_index_pipeline(&ctx, "c1_all_error", operations)
@@ -3326,6 +3370,67 @@ mod tests_risk26 {
         );
         // The tag version should be the seed version (no new data written).
         assert_eq!(resolved.unwrap(), v_seed, "tag must point to the prior data version");
+    }
+
+    /// A retryable Operation::Error must fail the push: the commit is not
+    /// tagged and last_indexed does not advance, so the producer retries it.
+    #[tokio::test]
+    async fn retryable_error_fails_and_does_not_tag() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store = LanceStore::new(tmp.path(), 8, 256 * 1024 * 1024, 128 * 1024 * 1024);
+        let tokenizer = test_tokenizer();
+        let chunk_params = ChunkParams { max_tokens: 512, overlap: 64 };
+        let provider = dummy_provider();
+        let http_client = reqwest::Client::new();
+        let domain = "admin/risk26_retryable";
+        let branch = "main";
+
+        // Seed with one doc so a prior version exists.
+        let seed_row = ChunkRow {
+            doc_id: "doc/seed".to_owned(),
+            doc_type: "T".to_owned(),
+            chunk_index: 0,
+            chunk_count: 1,
+            chunk_token_start: 0,
+            doc_token_len: 5,
+            embedding: vec![0.1; 8],
+            clustering_embedding: vec![0.1; 8],
+            content: "seed".to_owned(),
+        };
+        let v_seed = store
+            .io_upsert_chunks(domain, branch, "doc/seed", std::slice::from_ref(&seed_row))
+            .await
+            .expect("seed upsert");
+        store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
+        store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
+
+        // ACT: push a commit whose only op is a retryable error.
+        let operations = vec![
+            Operation::Error { message: "embedding store unavailable".to_owned(), kind: ErrorKind::Retryable },
+        ];
+        let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
+        let err = io_run_index_pipeline(&ctx, "c1_retryable", operations)
+            .await
+            .expect_err("retryable error must fail the push");
+        assert!(err.contains("retryable indexing error"), "error must carry the cause: {}", err);
+
+        // ASSERT: last_indexed NOT advanced (still at seed commit).
+        let li = store
+            .last_indexed(
+                &Domain::from_resource_path(&parse_domain(domain).unwrap()),
+                &BranchName::new(branch.to_owned()),
+            )
+            .await
+            .expect("last_indexed read");
+        assert_eq!(
+            li.commit.as_deref(),
+            Some("c0_seed"),
+            "last_indexed must NOT advance after a retryable error"
+        );
+
+        // ASSERT: the commit is untagged.
+        let resolved = store.io_resolve_commit(domain, branch, "c1_retryable").await.expect("resolve");
+        assert!(resolved.is_none(), "retryable-error commit must NOT be tagged");
     }
 
     /// Abort operation: pipeline must return Err and NOT advance last_indexed.
@@ -3543,9 +3648,9 @@ mod tests_risk26 {
         store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
         store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
 
-        // Push an all-error commit (no-op).
+        // Push an all-content-error commit (no-op).
         let error_ops = vec![
-            Operation::Error { message: "transient failure".to_owned() },
+            Operation::Error { message: "render failed: doc/broken".to_owned(), kind: ErrorKind::Content },
         ];
         let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
         io_run_index_pipeline(&ctx, "c1_noop", error_ops)
@@ -3798,10 +3903,10 @@ mod tests_streaming {
         store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
         store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
 
-        // ACT: streaming pipeline with all-Error operations.
+        // ACT: streaming pipeline with all-content-error operations.
         let (tx, rx) = mpsc::channel::<Operation>(16);
-        tx.send(Operation::Error { message: "error1".to_owned() }).await.unwrap();
-        tx.send(Operation::Error { message: "error2".to_owned() }).await.unwrap();
+        tx.send(Operation::Error { message: "error1".to_owned(), kind: ErrorKind::Content }).await.unwrap();
+        tx.send(Operation::Error { message: "error2".to_owned(), kind: ErrorKind::Content }).await.unwrap();
         drop(tx);
 
         let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
@@ -3823,6 +3928,128 @@ mod tests_streaming {
             li.commit.as_deref(),
             Some("c1_errors"),
             "streaming pipeline must advance last_indexed past all-error commit"
+        );
+    }
+
+    /// A retryable Operation::Error in the stream must fail the push before
+    /// any tag: last_indexed stays put so the commit is retried.
+    #[tokio::test]
+    async fn stream_retryable_error_fails_and_does_not_tag() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store = LanceStore::new(tmp.path(), 8, 256 * 1024 * 1024, 128 * 1024 * 1024);
+        let tokenizer = test_tokenizer();
+        let chunk_params = ChunkParams { max_tokens: 512, overlap: 64 };
+        let provider = dummy_provider();
+        let http_client = reqwest::Client::new();
+        let domain = "admin/stream_retryable";
+        let branch = "main";
+
+        // Seed.
+        let seed_row = ChunkRow {
+            doc_id: "doc/seed".to_owned(),
+            doc_type: "T".to_owned(),
+            chunk_index: 0,
+            chunk_count: 1,
+            chunk_token_start: 0,
+            doc_token_len: 5,
+            embedding: vec![0.1; 8],
+            clustering_embedding: vec![0.1; 8],
+            content: "seed".to_owned(),
+        };
+        let v_seed = store
+            .io_upsert_chunks(domain, branch, "doc/seed", std::slice::from_ref(&seed_row))
+            .await
+            .expect("seed upsert");
+        store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
+        store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
+
+        // ACT: streaming pipeline with a retryable error op.
+        let (tx, rx) = mpsc::channel::<Operation>(16);
+        tx.send(Operation::Error { message: "provider timeout".to_owned(), kind: ErrorKind::Retryable }).await.unwrap();
+        drop(tx);
+
+        let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
+        let err = io_run_index_pipeline_stream(&ctx, "c1_retryable", rx, None, &tokio_util::sync::CancellationToken::new(), None)
+            .await
+            .expect_err("retryable error must fail the streaming pipeline");
+        assert!(err.contains("retryable indexing error"), "error must carry the cause: {}", err);
+
+        // last_indexed must NOT advance.
+        let li = store
+            .last_indexed(
+                &Domain::from_resource_path(&parse_domain(domain).unwrap()),
+                &BranchName::new(branch.to_owned()),
+            )
+            .await
+            .expect("last_indexed read");
+        assert_eq!(
+            li.commit.as_deref(),
+            Some("c0_seed"),
+            "last_indexed must NOT advance after a retryable error"
+        );
+    }
+
+    /// A commit-level content failure (invalid embedding template, bad
+    /// query) makes the producer report one Error op and end the stream
+    /// without enumerating the remaining documents. The error covers them:
+    /// the push must not be rejected as truncated and the commit must tag.
+    #[tokio::test]
+    async fn stream_content_error_covers_unenumerated_docs() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store = LanceStore::new(tmp.path(), 8, 256 * 1024 * 1024, 128 * 1024 * 1024);
+        let tokenizer = test_tokenizer();
+        let chunk_params = ChunkParams { max_tokens: 512, overlap: 64 };
+        let provider = dummy_provider();
+        let http_client = reqwest::Client::new();
+        let domain = "admin/stream_expected_errors";
+        let branch = "main";
+
+        // Seed.
+        let seed_row = ChunkRow {
+            doc_id: "doc/seed".to_owned(),
+            doc_type: "T".to_owned(),
+            chunk_index: 0,
+            chunk_count: 1,
+            chunk_token_start: 0,
+            doc_token_len: 5,
+            embedding: vec![0.1; 8],
+            clustering_embedding: vec![0.1; 8],
+            content: "seed".to_owned(),
+        };
+        let v_seed = store
+            .io_upsert_chunks(domain, branch, "doc/seed", std::slice::from_ref(&seed_row))
+            .await
+            .expect("seed upsert");
+        store.io_tag_commit(domain, branch, "c0_seed", v_seed).await.expect("tag seed");
+        store.update_last_indexed(domain, branch, "c0_seed", v_seed).await;
+
+        // ACT: one content-error op with expected_docs=2 — the commit-level
+        // failure shape. received (1) < expected (2), but the content error
+        // covers the unenumerated remainder, so this must tag, not truncate.
+        let (tx, rx) = mpsc::channel::<Operation>(16);
+        tx.send(Operation::Error { message: "invalid embedding template".to_owned(), kind: ErrorKind::Content }).await.unwrap();
+        drop(tx);
+
+        let ctx = make_ctx(&store, &tokenizer, &chunk_params, &provider, &http_client, domain, branch);
+        let (indexed, skipped) = io_run_index_pipeline_stream(&ctx, "c1_errors", rx, None, &tokio_util::sync::CancellationToken::new(), Some(2))
+            .await
+            .expect("commit-level content error must tag despite fewer ops than expected");
+
+        assert_eq!(indexed, 0);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].kind, Some(ErrorKind::Content), "content skip must be classified");
+
+        let li = store
+            .last_indexed(
+                &Domain::from_resource_path(&parse_domain(domain).unwrap()),
+                &BranchName::new(branch.to_owned()),
+            )
+            .await
+            .expect("last_indexed read");
+        assert_eq!(
+            li.commit.as_deref(),
+            Some("c1_errors"),
+            "all-content-error commit must advance last_indexed"
         );
     }
 
